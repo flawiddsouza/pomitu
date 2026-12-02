@@ -154,7 +154,7 @@ To build the project:
 npm run build
 ```
 
-This also builds the Go launcher in `launcher/` for each supported platform into `dist/launcher/<platform>-<arch>/`. The list of platforms is in `scripts/build-launcher.ts`. Pomitu starts each app through the launcher, which starts a small logger for the app. The logger starts the app, writes its log lines and exits after the app does. The pid pomitu records is the logger's. On Windows the launcher is also what lets an app outlive pomitu with a hidden console, which Node can't do.
+This also builds the Go launcher in `launcher/` for each supported platform into `dist/launcher/<platform>-<arch>/`. The list of platforms is in `scripts/build-launcher.ts`. Pomitu starts each app through the launcher, which starts a small logger for the app. The logger starts the app, writes its log lines and exits after the app does. The logger writes its pid to the app's pid file and holds a lock on the file until it exits, and pomitu counts an app as running only while that lock is held, since the OS may give the pid to another process once the logger is gone. On Windows the launcher is also what lets an app outlive pomitu with a hidden console, which Node can't do.
 
 To build and run:
 ```sh

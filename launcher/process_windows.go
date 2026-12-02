@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"syscall"
 )
@@ -37,3 +38,42 @@ func resolveProgram(req request) (string, error) {
 
 // taskkill /F ends the logger without a signal, so nothing to do
 func keepRunningOnStop() {}
+
+const errorSharingViolation syscall.Errno = 32
+
+// Windows' lock is the share mode: others may read the file but not open it for
+// writing or delete it while the logger has it open. Node checks a pid file by
+// opening it for writing, since starting this program to check takes too long
+// for a TUI that checks every second.
+func lockPidFile(path string) (*os.File, error) {
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	var handle syscall.Handle
+	err = retryLock(func() (bool, error) {
+		var err error
+		handle, err = syscall.CreateFile(name, syscall.GENERIC_WRITE, syscall.FILE_SHARE_READ, nil,
+			syscall.CREATE_ALWAYS, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		return err == errorSharingViolation, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), path), nil
+}
+
+func pidFileIsHeld(path string) bool {
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return false
+	}
+	handle, err := syscall.CreateFile(name, syscall.GENERIC_WRITE,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil,
+		syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err == errorSharingViolation
+	}
+	syscall.CloseHandle(handle)
+	return false
+}

@@ -127,7 +127,16 @@ export function ProcessTUI({ configPath }: ProcessTUIProps) {
     // Poll process status, since apps can also be started and stopped from the command line
     useEffect(() => {
         const update = () => {
-            const next = computeStatuses()
+            let next: ProcessStatus[]
+            try {
+                next = computeStatuses()
+            } catch (error: unknown) {
+                // On Linux and macOS the check runs the launcher, which can fail to start
+                setMessage(`Error checking apps: ${(error as Error).message}`)
+                setMessageColor('red')
+                setTimeout(() => setMessage(''), 3000)
+                return
+            }
             setProcesses(prev => JSON.stringify(prev) === JSON.stringify(next) ? prev : next)
         }
         update()

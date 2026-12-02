@@ -2,6 +2,14 @@ import * as fs from 'node:fs'
 import { getPomituPidsDirectory } from '../helpers.js'
 import * as path from 'node:path'
 
+export interface PidFile {
+    pid: number
+    // Whether the logger that wrote it holds a lock on it while it runs. Pid files
+    // from pomitu versions before the lock hold only the pid.
+    locked: boolean
+}
+
+// The launcher's logger writes each app's pid file, see launcher/main.go
 export class PidManager {
     private pidsDirectory: string
 
@@ -9,31 +17,25 @@ export class PidManager {
         this.pidsDirectory = getPomituPidsDirectory()
     }
 
-    savePid(appName: string, pid: number): void {
-        const pidFilePath = this.getPidFilePath(appName)
-        fs.writeFileSync(pidFilePath, pid.toString())
-    }
-
-    getPid(appName: string): number | null {
-        const pidFilePath = this.getPidFilePath(appName)
-
-        if (!fs.existsSync(pidFilePath)) {
-            return null
-        }
-
+    getPid(appName: string): PidFile | null {
+        let content: string
         try {
-            const pidContent = fs.readFileSync(pidFilePath, 'utf-8')
-            return parseInt(pidContent)
+            content = fs.readFileSync(this.getPidFilePath(appName), 'utf-8')
         } catch {
             return null
         }
+        // Empty while a logger is still writing it
+        const match = /^(\d+)( locked)?\s*$/.exec(content)
+        return match ? { pid: Number(match[1]), locked: match[2] !== undefined } : null
     }
 
+    // Leaves the file when it can't be removed, such as on Windows while a stopped
+    // logger is still exiting. Nothing holds it after that, so it reads as stopped.
     removePid(appName: string): void {
-        const pidFilePath = this.getPidFilePath(appName)
-
-        if (fs.existsSync(pidFilePath)) {
-            fs.unlinkSync(pidFilePath)
+        try {
+            fs.rmSync(this.getPidFilePath(appName), { force: true })
+        } catch {
+            // See above
         }
     }
 
@@ -45,7 +47,7 @@ export class PidManager {
         return fs.readdirSync(this.pidsDirectory).filter(file => file.endsWith('.pid'))
     }
 
-    private getPidFilePath(appName: string): string {
+    getPidFilePath(appName: string): string {
         return path.join(this.pidsDirectory, `${appName}.pid`)
     }
 }

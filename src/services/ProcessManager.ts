@@ -1,5 +1,5 @@
 import crossSpawn from 'cross-spawn'
-import { spawn as nodeSpawn } from 'node:child_process'
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process'
 import { parse } from 'shell-quote'
 import * as fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +9,7 @@ import {
     pidIsRunning,
     getFileNameFriendlyName,
 } from '../helpers.js'
-import { PidManager } from './PidManager.js'
+import { PidManager, type PidFile } from './PidManager.js'
 import { LogManager } from './LogManager.js'
 import { getAppEnvironment } from './Environment.js'
 import type { AppConfig, Config } from './ConfigManager.js'
@@ -42,6 +42,20 @@ interface ParsedCommand {
 const parseCommand = (crossSpawn as unknown as {
     _parse(command: string, args: string[], options: object): ParsedCommand
 })._parse
+
+function prepareLauncher(): void {
+    if (!fs.existsSync(launcherPath)) {
+        throw new Error(`pomitu has no launcher for ${process.platform}-${process.arch}, expected at ${launcherPath}`)
+    }
+    // npm packs files without their execute permission when it runs on Windows
+    if (process.platform !== 'win32' && (fs.statSync(launcherPath).mode & 0o111) === 0) {
+        try {
+            fs.chmodSync(launcherPath, 0o755)
+        } catch (error: unknown) {
+            throw new Error(`the launcher isn't executable and pomitu can't change that (${(error as Error).message}). Run: chmod +x "${launcherPath}"`)
+        }
+    }
+}
 
 function killProcess(pid: number): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -87,9 +101,7 @@ export class ProcessManager {
             this.logManager.clearAppLogs(fileNameFriendAppName)
         }
 
-        const pid = await this.spawnProcess(app, run)
-        this.pidManager.savePid(fileNameFriendAppName, pid)
-        return pid
+        return this.spawnProcess(app, run)
     }
 
     // Stops the app if running, then starts it. Returns its new pid.
@@ -147,28 +159,51 @@ export class ProcessManager {
     }
 
     getRunningPid(name: string): number | null {
-        const pid = this.pidManager.getPid(getFileNameFriendlyName(name))
-        return pid !== null && pidIsRunning(pid) ? pid : null
+        const [info] = this.checkPidFiles([getFileNameFriendlyName(name)])
+        return info?.isRunning ? info.pid : null
     }
 
     listRunningProcesses(): ProcessInfo[] {
-        const pidFiles = this.pidManager.getAllPidFiles()
-        const processes: ProcessInfo[] = []
+        return this.checkPidFiles(this.pidManager.getAllPidFiles().map(pidFile => pidFile.replace('.pid', '')))
+    }
 
-        for (const pidFile of pidFiles) {
-            const appName = pidFile.replace('.pid', '')
-            const pid = this.pidManager.getPid(appName)
+    // An app runs while its logger holds its pid file. Its pid alone can't tell,
+    // since the OS gives a pid to a new process once the old one is gone.
+    private checkPidFiles(appNames: string[]): ProcessInfo[] {
+        const files = appNames
+            .map(name => ({ name, file: this.pidManager.getPid(name) }))
+            .filter((entry): entry is { name: string, file: PidFile } => entry.file !== null)
+        const locked = files.filter(entry => entry.file.locked)
+        const held = this.pidFilesHeld(locked.map(entry => this.pidManager.getPidFilePath(entry.name)))
+        const heldByName = new Map(locked.map((entry, i) => [entry.name, held[i]]))
+        return files.map(({ name, file }) => ({
+            name,
+            pid: file.pid,
+            // A pid file from a pomitu version before the lock can only be checked
+            // by its pid, which may belong to another process by now
+            isRunning: file.locked ? heldByName.get(name) === true : pidIsRunning(file.pid),
+        }))
+    }
 
-            if (pid) {
-                processes.push({
-                    name: appName,
-                    pid,
-                    isRunning: pidIsRunning(pid)
-                })
-            }
+    private pidFilesHeld(paths: string[]): boolean[] {
+        if (paths.length === 0) {
+            return []
         }
-
-        return processes
+        if (process.platform === 'win32') {
+            // The logger lets others only read its pid file, see launcher/process_windows.go
+            return paths.map(path => {
+                try {
+                    fs.closeSync(fs.openSync(path, 'r+'))
+                    return false
+                } catch (error: unknown) {
+                    return (error as NodeJS.ErrnoException).code === 'EBUSY'
+                }
+            })
+        }
+        // Node can't test a flock lock
+        prepareLauncher()
+        const output = execFileSync(launcherPath, ['--held', ...paths], { encoding: 'utf-8' })
+        return output.split('\n').slice(0, paths.length).map(line => line === '1')
     }
 
     private async spawnProcess(app: AppConfig, command: string[]): Promise<number> {
@@ -195,6 +230,7 @@ export class ProcessManager {
             env: Object.entries(env).map(([name, value]) => `${name}=${value}`),
             stdout: stdoutPath,
             stderr: stderrPath,
+            pidFile: this.pidManager.getPidFilePath(fileNameFriendAppName),
         })
     }
 
@@ -202,16 +238,10 @@ export class ProcessManager {
     // line, and reports the logger's pid. It is needed on Windows anyway, since Node
     // can't start a process there that both outlives it and has a hidden console.
     private launch(app: AppConfig, request: object): Promise<number> {
-        if (!fs.existsSync(launcherPath)) {
-            return Promise.reject(new Error(`Error starting ${app.name}: pomitu has no launcher for ${process.platform}-${process.arch}, expected at ${launcherPath}`))
-        }
-        // npm packs files without their execute permission when it runs on Windows
-        if (process.platform !== 'win32' && (fs.statSync(launcherPath).mode & 0o111) === 0) {
-            try {
-                fs.chmodSync(launcherPath, 0o755)
-            } catch (error: unknown) {
-                return Promise.reject(new Error(`Error starting ${app.name}: the launcher isn't executable and pomitu can't change that (${(error as Error).message}). Run: chmod +x "${launcherPath}"`))
-            }
+        try {
+            prepareLauncher()
+        } catch (error: unknown) {
+            return Promise.reject(new Error(`Error starting ${app.name}: ${(error as Error).message}`))
         }
         return new Promise((resolve, reject) => {
             const launcher = nodeSpawn(launcherPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })

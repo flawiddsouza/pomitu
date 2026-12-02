@@ -12,6 +12,13 @@
 //
 // Reads a JSON request on stdin. Go passes a process only the handles it is given,
 // so neither the logger nor the app can hold pomitu's pipes open.
+//
+// The logger writes its pid to the app's pid file and holds a lock on the file
+// until it exits, the way BSD's pidfile(3) does. The OS releases the lock however
+// the logger ends, including a crash, a kill or a shutdown, so a pid file that
+// nothing holds belongs to a logger that is gone, even when another process has
+// since been given its pid. `pomitu-runner --held <file>...` prints 1 for each
+// file a logger holds and 0 for the rest.
 package main
 
 import (
@@ -39,10 +46,15 @@ type request struct {
 	Env      []string `json:"env"`
 	Stdout   string   `json:"stdout"`
 	Stderr   string   `json:"stderr"`
+	PidFile  string   `json:"pidFile"`
 }
 
 const (
 	loggerFlag = "--logger"
+	heldFlag   = "--held"
+	// How long the logger waits for a pid file that pomitu is checking, or that a
+	// logger being stopped still holds
+	lockWait = 3 * time.Second
 	// How long the logger keeps copying output after the app exits, for programs
 	// the app started that still write to it
 	drainAfterExit = 2 * time.Second
@@ -52,6 +64,16 @@ const (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == loggerFlag {
 		runLogger()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == heldFlag {
+		for _, path := range os.Args[2:] {
+			if pidFileIsHeld(path) {
+				fmt.Println(1)
+			} else {
+				fmt.Println(0)
+			}
+		}
 		return
 	}
 	pid, err := launch()
@@ -109,19 +131,51 @@ func launch() (int, error) {
 	return pid, nil
 }
 
+// After the pid in a pid file whose logger holds a lock on it. Pid files from
+// pomitu versions before the lock hold only the pid.
+const lockedMarker = " locked"
+
+var pidFile *os.File
+
+// Waits while the lock fails only because another process holds the file briefly
+func retryLock(lock func() (bool, error)) error {
+	deadline := time.Now().Add(lockWait)
+	for {
+		busy, err := lock()
+		if !busy || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func runLogger() {
+	var req request
 	fail := func(err error) {
+		// Otherwise `pomitu ls` lists an app that never started
+		if pidFile != nil {
+			pidFile.Close()
+			os.Remove(req.PidFile)
+		}
 		fmt.Fprintln(os.Stdout, err)
 		os.Exit(1)
 	}
 
-	var req request
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
 		fail(fmt.Errorf("invalid request: %w", err))
 	}
 	program, err := resolveProgram(req)
 	if err != nil {
 		fail(err)
+	}
+
+	// Kept in a package variable so the garbage collector never closes it
+	pidFile, err = lockPidFile(req.PidFile)
+	if err != nil {
+		fail(fmt.Errorf("could not lock %s: %w", req.PidFile, err))
+	}
+	if _, err := fmt.Fprintf(pidFile, "%d%s\n", os.Getpid(), lockedMarker); err != nil {
+		fail(fmt.Errorf("could not write %s: %w", req.PidFile, err))
 	}
 
 	stdoutLog, err := os.OpenFile(req.Stdout, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
